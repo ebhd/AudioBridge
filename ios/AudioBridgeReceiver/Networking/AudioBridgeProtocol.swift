@@ -9,6 +9,7 @@ enum AudioBridgeProtocol {
     static let frameMilliseconds = 5
     static let framesPerPacket = 240
     static let bytesPerSample = 2
+    static let receiverPort: UInt16 = 43_121
     static let audioPayloadSize = framesPerPacket * Int(channelCount) * bytesPerSample
 }
 

@@ -73,10 +73,16 @@ final class ReceiverService {
                 return
             }
 
+            let parameters = NWParameters.udp
+            parameters.requiredLocalEndpoint = .hostPort(
+                host: "0.0.0.0",
+                port: NWEndpoint.Port(rawValue: AudioBridgeProtocol.receiverPort)!
+            )
+            parameters.allowLocalEndpointReuse = true
             let connection = NWConnection(
                 host: NWEndpoint.Host(configuration.host),
                 port: port,
-                using: .udp
+                using: parameters
             )
             self.connection = connection
             connection.stateUpdateHandler = { [weak self, weak connection] state in
