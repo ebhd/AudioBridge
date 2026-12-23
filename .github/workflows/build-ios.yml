@@ -2,6 +2,14 @@ name: Build iPhone app
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard macOS runner
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+        default: macos-15-intel
   push:
     branches: [main]
     paths:
@@ -11,7 +19,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 30
 
     steps:
@@ -31,6 +39,37 @@ jobs:
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned device app
+        run: |
+          xcodebuild \
+            -project ios/AudioBridgeReceiver.xcodeproj \
+            -scheme AudioBridgeReceiver \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath artifacts/ios-device \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          app_path="artifacts/ios-device/Build/Products/Release-iphoneos/AudioBridge.app"
+          test -d "$app_path"
+          mkdir -p artifacts/ios-package/Payload
+          ditto "$app_path" artifacts/ios-package/Payload/AudioBridge.app
+          cd artifacts/ios-package
+          zip -qry ../AudioBridge-unsigned.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioBridge-iPhone-unsigned
+          path: artifacts/AudioBridge-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Choose an iPhone simulator
         id: simulator
@@ -64,34 +103,3 @@ jobs:
             -derivedDataPath artifacts/ios-tests \
             CODE_SIGNING_ALLOWED=NO \
             test
-
-      - name: Build unsigned device app
-        run: |
-          xcodebuild \
-            -project ios/AudioBridgeReceiver.xcodeproj \
-            -scheme AudioBridgeReceiver \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath artifacts/ios-device \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build
-
-      - name: Package unsigned IPA
-        shell: bash
-        run: |
-          app_path="artifacts/ios-device/Build/Products/Release-iphoneos/AudioBridge.app"
-          test -d "$app_path"
-          mkdir -p artifacts/ios-package/Payload
-          ditto "$app_path" artifacts/ios-package/Payload/AudioBridge.app
-          cd artifacts/ios-package
-          zip -qry ../AudioBridge-unsigned.ipa Payload
-
-      - name: Upload IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: AudioBridge-iPhone-unsigned
-          path: artifacts/AudioBridge-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 14
