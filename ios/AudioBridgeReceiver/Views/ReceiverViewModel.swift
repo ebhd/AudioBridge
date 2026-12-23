@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Network
 
 final class ReceiverViewModel: ObservableObject {
     @Published var host: String
@@ -43,15 +44,19 @@ final class ReceiverViewModel: ObservableObject {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCode = pairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !cleanHost.isEmpty else {
-            validationMessage = "Enter the Windows address shown by the sender."
+        let address = IPv4Address(cleanHost).map { Array($0.rawValue) }
+        guard let address,
+              address[0] == 10 ||
+              (address[0] == 172 && (16...31).contains(address[1])) ||
+              (address[0] == 192 && address[1] == 168) else {
+            validationMessage = "Enter the Windows sender's private IPv4 address."
             return
         }
         guard let parsedPort = UInt16(port), parsedPort > 0 else {
             validationMessage = "Enter a port between 1 and 65535."
             return
         }
-        guard cleanCode.count == 6, cleanCode.allSatisfy(\.isNumber) else {
+        guard cleanCode.utf8.count == 6, cleanCode.utf8.allSatisfy({ (48...57).contains($0) }) else {
             validationMessage = "Enter the six-digit pairing code from Windows."
             return
         }

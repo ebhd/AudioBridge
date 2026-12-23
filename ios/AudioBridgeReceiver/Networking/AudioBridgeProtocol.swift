@@ -10,7 +10,6 @@ enum AudioBridgeProtocol {
     static let framesPerPacket = 240
     static let bytesPerSample = 2
     static let audioPayloadSize = framesPerPacket * Int(channelCount) * bytesPerSample
-    static let playbackChunkPackets = 4
 }
 
 enum AudioBridgePacketType: UInt8 {

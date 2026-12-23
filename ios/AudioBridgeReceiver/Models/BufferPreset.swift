@@ -19,6 +19,10 @@ enum BufferPreset: String, CaseIterable, Identifiable {
         targetPacketCount * AudioBridgeProtocol.frameMilliseconds
     }
 
+    var playbackChunkPackets: Int {
+        self == .lowDelay ? 2 : 4
+    }
+
     var explanation: String {
         switch self {
         case .lowDelay:

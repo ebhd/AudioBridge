@@ -20,6 +20,8 @@ final class ReceiverService {
     private var jitterBuffer = JitterBuffer(targetDepth: BufferPreset.balanced.targetPacketCount)
     private var pendingPlaybackData = Data()
     private var configuration: ReceiverConfiguration?
+    private var bufferPreset = BufferPreset.balanced
+    private var isInterrupted = false
     private var metrics = ReceiverMetrics.zero
     private var packetsInCurrentSecond = 0
     private var lastPacketArrival: TimeInterval?
@@ -33,9 +35,16 @@ final class ReceiverService {
         audioSession.onRouteChanged = { [weak self] routeName in
             self?.notifyRoute(routeName)
         }
-        audioSession.onInterruptionEnded = { [weak self] in
+        audioSession.onInterruptionChanged = { [weak self] type in
             self?.networkQueue.async {
-                self?.rebuildPlaybackEngine(reason: "Audio interruption ended; playback recovered automatically.")
+                guard let self, self.hasAcknowledgement else { return }
+                self.isInterrupted = type == .began
+                if self.isInterrupted {
+                    self.resetPlaybackQueue()
+                    self.notifyState(.waitingForAudio)
+                } else {
+                    self.rebuildPlaybackEngine(reason: "Audio interruption ended; playback recovered automatically.")
+                }
             }
         }
         audioSession.onMediaServicesReset = { [weak self] in
@@ -50,6 +59,7 @@ final class ReceiverService {
             guard let self else { return }
             self.disconnectInternal(notify: false)
             self.configuration = configuration
+            self.bufferPreset = configuration.bufferPreset
             self.jitterBuffer = JitterBuffer(targetDepth: configuration.bufferPreset.targetPacketCount)
             self.metrics = .zero
             self.pendingPlaybackData.removeAll(keepingCapacity: true)
@@ -69,10 +79,9 @@ final class ReceiverService {
                 using: .udp
             )
             self.connection = connection
-            connection.stateUpdateHandler = { [weak self] state in
-                self?.networkQueue.async {
-                    self?.handleConnectionState(state)
-                }
+            connection.stateUpdateHandler = { [weak self, weak connection] state in
+                guard let self, let connection, self.connection === connection else { return }
+                self.handleConnectionState(state)
             }
             connection.start(queue: self.networkQueue)
         }
@@ -80,7 +89,11 @@ final class ReceiverService {
 
     func updateBufferPreset(_ preset: BufferPreset) {
         networkQueue.async { [weak self] in
-            self?.jitterBuffer.setTargetDepth(preset.targetPacketCount)
+            guard let self, self.bufferPreset != preset else { return }
+            self.bufferPreset = preset
+            self.jitterBuffer.setTargetDepth(preset.targetPacketCount)
+            self.resetPlaybackQueue()
+            if self.hasAcknowledgement { self.notifyState(.waitingForAudio) }
         }
     }
 
@@ -95,8 +108,10 @@ final class ReceiverService {
         case .ready:
             log("UDP connection is ready.")
             sendHello()
-            receiveNextMessage()
-            startTimers()
+            if heartbeatTimer == nil, let connection {
+                receiveNextMessage(on: connection)
+                startTimers()
+            }
         case .waiting(let error):
             log("Network is waiting: \(error.localizedDescription)")
             notifyState(.reconnecting)
@@ -114,7 +129,7 @@ final class ReceiverService {
         helloAttempts += 1
         let data = PacketCodec.encodeHello(
             pairingCode: configuration.pairingCode,
-            preset: configuration.bufferPreset
+            preset: bufferPreset
         )
         send(data)
         log("Pairing request sent to \(configuration.host):\(configuration.port).")
@@ -130,19 +145,18 @@ final class ReceiverService {
         })
     }
 
-    private func receiveNextMessage() {
-        connection?.receiveMessage { [weak self] data, _, _, error in
-            guard let self else { return }
-            self.networkQueue.async {
-                if let data {
-                    self.handleIncoming(data)
-                }
-                if let error {
-                    self.log("Receive error: \(error.localizedDescription)")
-                }
-                if self.connection != nil {
-                    self.receiveNextMessage()
-                }
+    private func receiveNextMessage(on connection: NWConnection) {
+        connection.receiveMessage { [weak self, weak connection] data, _, _, error in
+            guard let self, let connection, self.connection === connection else { return }
+            if let error {
+                self.fail("AudioBridge lost its connection: \(error.localizedDescription)")
+                return
+            }
+            if let data {
+                self.handleIncoming(data)
+            }
+            if self.connection === connection {
+                self.receiveNextMessage(on: connection)
             }
         }
     }
@@ -150,23 +164,22 @@ final class ReceiverService {
     private func handleIncoming(_ data: Data) {
         do {
             let packet = try PacketCodec.decode(data)
-            lastValidPacketAt = ProcessInfo.processInfo.systemUptime
             switch packet.type {
-            case .helloAcknowledgement:
+            case .helloAcknowledgement where packet.payload.isEmpty:
+                lastValidPacketAt = ProcessInfo.processInfo.systemUptime
                 handleAcknowledgement()
-            case .audio:
+            case .audio where hasAcknowledgement:
+                lastValidPacketAt = ProcessInfo.processInfo.systemUptime
                 handleAudio(packet)
-            case .ping:
-                send(PacketCodec.encode(type: .pong, timestamp: packet.timestamp))
-            case .pong:
-                break
-            case .stop:
-                notifyState(.waitingForAudio)
-            case .hello:
+            case .pong where hasAcknowledgement && packet.payload.isEmpty:
+                lastValidPacketAt = ProcessInfo.processInfo.systemUptime
+            case .stop where hasAcknowledgement && packet.payload.isEmpty:
+                fail("The Windows sender disconnected. Enter its current pairing code to reconnect.", sendStop: false)
+            default:
                 break
             }
         } catch {
-            log("Ignored invalid packet: \(error.localizedDescription)")
+            return
         }
     }
 
@@ -183,13 +196,17 @@ final class ReceiverService {
     }
 
     private func handleAudio(_ packet: AudioBridgePacket) {
-        guard hasAcknowledgement else { return }
+        guard !isInterrupted else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         if let lastPacketArrival {
-            let observedInterval = (now - lastPacketArrival) * 1_000
-            let deviation = abs(observedInterval - Double(AudioBridgeProtocol.frameMilliseconds))
-            calculatedJitter += (deviation - calculatedJitter) / 16
+            let interval = now - lastPacketArrival
+            if interval > 0.3 {
+                resetPlaybackQueue()
+            } else {
+                let deviation = abs(interval * 1_000 - Double(AudioBridgeProtocol.frameMilliseconds))
+                calculatedJitter += (deviation - calculatedJitter) / 16
+            }
         }
         lastPacketArrival = now
 
@@ -205,22 +222,19 @@ final class ReceiverService {
         metrics.packetsReceived += 1
         packetsInCurrentSecond += 1
         drainJitterBuffer()
-
-        if !hasPlayedAudio {
-            hasPlayedAudio = true
-            notifyState(.playing)
-            log("First audio packet is playing.")
-        }
     }
 
     private func drainJitterBuffer() {
-        let chunkBytes = AudioBridgeProtocol.audioPayloadSize * AudioBridgeProtocol.playbackChunkPackets
+        let chunkBytes = AudioBridgeProtocol.audioPayloadSize * bufferPreset.playbackChunkPackets
         while let packet = jitterBuffer.popReady() {
             pendingPlaybackData.append(packet.payload)
             while pendingPlaybackData.count >= chunkBytes {
-                let chunk = pendingPlaybackData.prefix(chunkBytes)
-                pendingPlaybackData.removeFirst(chunkBytes)
-                playbackEngine?.enqueue(pcm16LittleEndian: Data(chunk))
+                playbackEngine?.enqueue(pcm16LittleEndian: Data(pendingPlaybackData.prefix(chunkBytes)))
+                pendingPlaybackData.removeAll(keepingCapacity: true)
+                if !hasPlayedAudio {
+                    hasPlayedAudio = true
+                    notifyState(.playing)
+                }
             }
         }
     }
@@ -240,7 +254,9 @@ final class ReceiverService {
                     self.sendHello()
                 }
             } else if now - self.lastValidPacketAt > 6 {
-                self.hasPlayedAudio = false
+                self.hasAcknowledgement = false
+                self.helloAttempts = 0
+                self.resetPlaybackQueue()
                 self.notifyState(.reconnecting)
                 self.sendHello()
             }
@@ -260,12 +276,11 @@ final class ReceiverService {
 
     private func publishMetrics() {
         let packetsThisSecond = packetsInCurrentSecond
-        let recoveryThreshold = max(
-            50,
-            (configuration?.bufferPreset.targetPacketCount ?? BufferPreset.balanced.targetPacketCount) * 8
-        )
+        let chunkMilliseconds = AudioBridgeProtocol.frameMilliseconds * bufferPreset.playbackChunkPackets
+        let recoveryThreshold = (bufferPreset.targetMilliseconds + 150) / chunkMilliseconds
         if packetsThisSecond > 0,
            hasPlayedAudio,
+           !isInterrupted,
            playbackEngine?.needsRecovery(maxScheduledBuffers: recoveryThreshold) == true {
             rebuildPlaybackEngine(reason: "Playback stalled; AudioBridge recovered automatically.")
         }
@@ -276,9 +291,8 @@ final class ReceiverService {
         metrics.packetsReordered = snapshot.reorderedPackets
         metrics.bufferDepth = snapshot.depth
         metrics.jitterMilliseconds = calculatedJitter
-        metrics.estimatedLatencyMilliseconds = (configuration?.bufferPreset.targetMilliseconds ?? 0)
-            + audioSession.outputLatencyMilliseconds
-            + (AudioBridgeProtocol.frameMilliseconds * AudioBridgeProtocol.playbackChunkPackets)
+        metrics.estimatedLatencyMilliseconds = bufferPreset.targetMilliseconds
+            + audioSession.outputLatencyMilliseconds + chunkMilliseconds
         packetsInCurrentSecond = 0
 
         let metrics = metrics
@@ -288,20 +302,25 @@ final class ReceiverService {
     }
 
     private func startPlaybackEngine() throws {
+        guard playbackEngine == nil else { return }
         let engine = try PCMPlaybackEngine(audioSession: audioSession)
+        engine.onConfigurationChanged = { [weak self, weak engine] in
+            self?.networkQueue.async {
+                guard let self, let engine, self.playbackEngine === engine else { return }
+                self.rebuildPlaybackEngine(reason: "Playback recovered after an audio route change.")
+            }
+        }
         try engine.start()
         playbackEngine = engine
         notifyRoute(audioSession.currentRouteName)
     }
 
     private func rebuildPlaybackEngine(reason: String) {
-        guard hasAcknowledgement, playbackEngine != nil else { return }
+        guard hasAcknowledgement, !isInterrupted, playbackEngine != nil else { return }
 
         playbackEngine?.stop()
         playbackEngine = nil
-        jitterBuffer.reset()
-        pendingPlaybackData.removeAll(keepingCapacity: true)
-        hasPlayedAudio = false
+        resetPlaybackQueue()
 
         do {
             try startPlaybackEngine()
@@ -312,12 +331,26 @@ final class ReceiverService {
         }
     }
 
-    private func disconnectInternal(notify: Bool) {
-        if hasAcknowledgement {
-            send(PacketCodec.encode(type: .stop))
+    private func resetPlaybackQueue() {
+        playbackEngine?.flush()
+        jitterBuffer.reset(keepingMetrics: true)
+        pendingPlaybackData.removeAll(keepingCapacity: true)
+        lastPacketArrival = nil
+        hasPlayedAudio = false
+    }
+
+    private func disconnectInternal(notify: Bool, sendStop: Bool = true) {
+        if let connection {
+            connection.stateUpdateHandler = nil
+            if hasAcknowledgement && sendStop {
+                connection.send(content: PacketCodec.encode(type: .stop), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                networkQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { connection.cancel() }
+            } else {
+                connection.cancel()
+            }
         }
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
         connection = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
@@ -330,6 +363,7 @@ final class ReceiverService {
         configuration = nil
         hasAcknowledgement = false
         hasPlayedAudio = false
+        isInterrupted = false
         helloAttempts = 0
         lastPacketArrival = nil
         lastValidPacketAt = 0
@@ -343,9 +377,10 @@ final class ReceiverService {
         }
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, sendStop: Bool = true) {
         log(message)
-        disconnectInternal(notify: false)
+        disconnectInternal(notify: false, sendStop: sendStop)
+        publishZeroMetrics()
         notifyState(.failed(message))
     }
 

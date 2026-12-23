@@ -3,12 +3,10 @@ import Foundation
 
 enum PCMPlaybackError: LocalizedError {
     case formatUnavailable
-    case bufferAllocationFailed
 
     var errorDescription: String? {
         switch self {
         case .formatUnavailable: "The iPhone could not create the required 48 kHz stereo audio format."
-        case .bufferAllocationFailed: "The iPhone could not allocate an audio playback buffer."
         }
     }
 }
@@ -22,6 +20,8 @@ final class PCMPlaybackEngine {
     private var isConfigured = false
     private var scheduledBufferCount = 0
     private var playbackGeneration: UInt64 = 0
+    private var configurationObserver: NSObjectProtocol?
+    var onConfigurationChanged: (() -> Void)?
 
     init(audioSession: AudioSessionController) throws {
         self.audioSession = audioSession
@@ -42,8 +42,24 @@ final class PCMPlaybackEngine {
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: format)
         engine.prepare()
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            audioSession.deactivate()
+            throw error
+        }
         isConfigured = true
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            self?.onConfigurationChanged?()
+        }
+    }
+
+    deinit {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
     }
 
     func enqueue(pcm16LittleEndian data: Data) {
@@ -71,14 +87,14 @@ final class PCMPlaybackEngine {
                         let sampleOffset = sourceOffset + channel * 2
                         let sampleBits = UInt16(bytes[sampleOffset]) | (UInt16(bytes[sampleOffset + 1]) << 8)
                         let sample = Int16(bitPattern: sampleBits)
-                        channels[channel][frame] = Float(sample) / Float(Int16.max)
+                        channels[channel][frame] = Float(sample) / 32_768
                     }
                 }
             }
 
             self.scheduledBufferCount += 1
             let generation = self.playbackGeneration
-            self.playerNode.scheduleBuffer(buffer) { [weak self] in
+            self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
                 self?.queue.async { [weak self] in
                     guard let self, self.playbackGeneration == generation else { return }
                     self.scheduledBufferCount = max(0, self.scheduledBufferCount - 1)
@@ -93,12 +109,16 @@ final class PCMPlaybackEngine {
     func needsRecovery(maxScheduledBuffers: Int) -> Bool {
         queue.sync {
             guard isConfigured else { return false }
-            return scheduledBufferCount > maxScheduledBuffers
+            return !engine.isRunning || scheduledBufferCount > maxScheduledBuffers
                 || (scheduledBufferCount > 0 && !playerNode.isPlaying)
         }
     }
 
     func stop() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         queue.sync {
             playbackGeneration &+= 1
             scheduledBufferCount = 0
@@ -112,6 +132,14 @@ final class PCMPlaybackEngine {
             }
             isConfigured = false
             audioSession.deactivate()
+        }
+    }
+
+    func flush() {
+        queue.sync {
+            playbackGeneration &+= 1
+            scheduledBufferCount = 0
+            playerNode.stop()
         }
     }
 }

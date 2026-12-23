@@ -55,4 +55,22 @@ final class JitterBufferTests: XCTestCase {
         XCTAssertEqual(buffer.popReady()?.sequence, 25)
         XCTAssertEqual(buffer.snapshot().droppedPackets, 3)
     }
+
+    func testSequenceWrapAndLateDuplicateDoNotStallPlayback() {
+        let buffer = JitterBuffer(targetDepth: 3)
+        func packet(_ sequence: UInt32) -> BufferedAudioPacket {
+            BufferedAudioPacket(sequence: sequence, timestamp: 0, payload: Data())
+        }
+
+        buffer.push(packet(UInt32.max))
+        buffer.push(packet(0))
+        buffer.push(packet(UInt32.max - 1))
+        XCTAssertEqual(buffer.popReady()?.sequence, UInt32.max - 1)
+        XCTAssertEqual(buffer.popReady()?.sequence, UInt32.max)
+        XCTAssertEqual(buffer.popReady()?.sequence, 0)
+        XCTAssertFalse(buffer.push(packet(UInt32.max)))
+        buffer.push(packet(1))
+        XCTAssertEqual(buffer.popReady()?.sequence, 1)
+        XCTAssertEqual(buffer.snapshot().depth, 0)
+    }
 }

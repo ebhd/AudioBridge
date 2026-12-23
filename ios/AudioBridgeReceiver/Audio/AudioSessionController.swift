@@ -8,7 +8,7 @@ final class AudioSessionController {
     private var mediaServicesResetObserver: NSObjectProtocol?
 
     var onRouteChanged: ((String) -> Void)?
-    var onInterruptionEnded: (() -> Void)?
+    var onInterruptionChanged: ((AVAudioSession.InterruptionType) -> Void)?
     var onMediaServicesReset: (() -> Void)?
 
     init() {
@@ -28,11 +28,11 @@ final class AudioSessionController {
         ) { [weak self] notification in
             guard
                 let rawValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                AVAudioSession.InterruptionType(rawValue: rawValue) == .ended
+                let type = AVAudioSession.InterruptionType(rawValue: rawValue)
             else {
                 return
             }
-            self?.onInterruptionEnded?()
+            self?.onInterruptionChanged?(type)
         }
 
         mediaServicesResetObserver = NotificationCenter.default.addObserver(
@@ -58,8 +58,9 @@ final class AudioSessionController {
 
     func activate() throws {
         try session.setCategory(.playback, mode: .default, options: [])
-        try session.setPreferredSampleRate(Double(AudioBridgeProtocol.sampleRate))
-        try session.setPreferredIOBufferDuration(0.005)
+        // The negotiated Bluetooth route can use a different rate or buffer duration.
+        try? session.setPreferredSampleRate(Double(AudioBridgeProtocol.sampleRate))
+        try? session.setPreferredIOBufferDuration(0.005)
         try session.setActive(true)
         onRouteChanged?(currentRouteName)
     }
@@ -72,7 +73,7 @@ final class AudioSessionController {
         guard let output = session.currentRoute.outputs.first else {
             return "No output route"
         }
-        return output.portName
+        return output.portType == .bluetoothA2DP ? "\(output.portName) (Bluetooth stereo)" : output.portName
     }
 
     var outputLatencyMilliseconds: Int {

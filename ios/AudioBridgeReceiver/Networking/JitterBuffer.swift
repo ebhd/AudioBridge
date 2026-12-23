@@ -38,16 +38,19 @@ final class JitterBuffer {
         lock.withAudioBridgeLock {
             guard packets[packet.sequence] == nil else { return false }
 
-            if let highestReceivedSequence, packet.sequence < highestReceivedSequence {
+            if let expectedSequence, Self.precedes(packet.sequence, expectedSequence) {
                 reorderedPackets += 1
+                return false
             }
-            if highestReceivedSequence == nil || packet.sequence > highestReceivedSequence! {
+            if let highestReceivedSequence, Self.precedes(packet.sequence, highestReceivedSequence) {
+                reorderedPackets += 1
+            } else {
                 highestReceivedSequence = packet.sequence
             }
 
             packets[packet.sequence] = packet
             if !primed && packets.count >= targetDepth {
-                expectedSequence = packets.keys.min()
+                expectedSequence = packets.keys.min(by: Self.precedes)
                 primed = true
             }
             return true
@@ -89,15 +92,21 @@ final class JitterBuffer {
         }
     }
 
-    func reset() {
+    func reset(keepingMetrics: Bool = false) {
         lock.withAudioBridgeLock {
             packets.removeAll(keepingCapacity: true)
             expectedSequence = nil
             highestReceivedSequence = nil
             primed = false
-            droppedPackets = 0
-            reorderedPackets = 0
+            if !keepingMetrics {
+                droppedPackets = 0
+                reorderedPackets = 0
+            }
         }
+    }
+
+    private static func precedes(_ left: UInt32, _ right: UInt32) -> Bool {
+        Int32(bitPattern: left &- right) < 0
     }
 }
 
